@@ -7,6 +7,27 @@ import sr
 HDR = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
        "Accept": "application/json, text/html, */*", "Accept-Language": "ko-KR,ko;q=0.9"}
 S = requests.Session(); S.headers.update(HDR)
+S.mount("https://", requests.adapters.HTTPAdapter(pool_maxsize=16))
+# 응답 없는 서버를 끝없이 기다리지 않게: 시간 제한이 없는 요청은 20초로 제한
+_req0 = requests.Session.request
+KRX = dict(bad=0, sec=0.0)                             # 거래소: 3번 연속 응답이 없거나 모두 합쳐 8분을 넘으면 오늘은 건너뜀
+def krx_off(): return KRX["bad"] >= 3 or KRX["sec"] > 480
+def _req(self, method, url, *a, **k):
+    if k.get("timeout") is None: k["timeout"] = 20
+    if "data.krx.co.kr" not in str(url): return _req0(self, method, url, *a, **k)
+    if krx_off(): raise RuntimeError("거래소 응답 없음 → 건너뜀")
+    t = time.time()
+    try:
+        x = _req0(self, method, url, *a, **k); KRX["bad"] = 0; return x
+    except Exception:
+        KRX["bad"] += 1; raise
+    finally: KRX["sec"] += time.time() - t
+requests.Session.request = _req
+# 45분이 넘으면 스스로 멈춤 (다음 업데이트가 뒤에서 밀리지 않게 · 사이트엔 직전 데이터가 그대로 남음)
+import threading
+def _too_long():
+    print("45분 초과 → 이번 업데이트는 중단", flush=True); os._exit(1)
+_wd = threading.Timer(45 * 60, _too_long); _wd.daemon = True
 norm = lambda s: re.sub(r"\s+", "", str(s)).lower()
 
 def num(x):
@@ -213,7 +234,8 @@ def short_scan(ok, kst):
                         ch = None
                         if pb is not None and c in pb.index: ch = round(r0 - float(pb.loc[c, "비중"]), 2)
                         new["bal"][str(c).zfill(6)] = [round(r0, 2), round(float(x["공매도금액"]) / 1e8), ch]
-            if new["per"] or new["bal"]:
+            if krx_off(): print("short: 거래소가 응답하지 않아 직전 데이터를 그대로 씀")
+            elif new["per"] or new["bal"]:
                 SH = new; json.dump(SH, open("short.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
                 print("short 갱신", SH.get("d"), "잔고", SH.get("bd"), len(SH["per"]), len(SH["bal"]))
         except Exception as e: print("short_scan 실패:", e)
@@ -278,6 +300,7 @@ def fx_cost(ok, kst):
                 if any(abs((datetime.datetime.strptime(d, "%Y%m%d") - tgt).days) <= 3 for d in have): continue
                 d, h = last_day(tgt)
                 if d: have[d] = h
+            if krx_off(): raise RuntimeError("거래소 응답 없음")
             cut = (t0 - datetime.timedelta(days=372)).strftime("%Y%m%d")
             wk = {}                                                    # 한 주에 하나(그 주 마지막 거래일)만 남김
             for d in have:
@@ -328,6 +351,7 @@ def fx_cost(ok, kst):
                 out[c] = [w[0] if w else None, w[1] if w else None, rise, round(now, 2), 1 if recent else 0,
                           round(a3[0]) if a3 and a3[0] and a3[1] >= 10 else None, round(a12[0]) if a12 and a12[0] and a12[1] >= 10 else None,
                           f"{dmin[:4]}.{dmin[4:6]}.{dmin[6:]}", w[2] if w else None]
+            if krx_off(): raise RuntimeError("거래소 응답 없음")
             FC = dict(run=today, d=f"{d0[:4]}.{d0[4:6]}.{d0[6:]}", codes=codes, w=W, res=out)
             json.dump(FC, open("fxcost.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
             print("fxcost 갱신", FC["d"], "주간기록", len(W), "종목", len(out), "이번 매수 평단", sum(1 for v in out.values() if v[0]))
@@ -409,6 +433,48 @@ def _pick(it, *cands):
             if k.lower() in lk: return num(it[ok])
     return 0.0
 
+def candles_naver(code, n=130):
+    """네이버 일봉 (과거→최신) — 다음과 같은 형식"""
+    now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)
+    fr = (now - datetime.timedelta(days=int(n * 1.6) + 20)).strftime("%Y%m%d")
+    r = S.get(f"https://api.stock.naver.com/chart/domestic/item/{code}/day?startDateTime={fr}0000&endDateTime={now:%Y%m%d}2359", timeout=10)
+    if r.status_code != 200: raise RuntimeError(f"naver chart HTTP {r.status_code}")
+    rows = []
+    for x in r.json():
+        d = str(x.get("localDate") or ""); c = num(x.get("closePrice"))
+        if len(d) != 8 or not c: continue
+        rows.append(dict(d=f"{d[:4]}-{d[4:6]}-{d[6:]}", c=c, o=num(x.get("openPrice")) or c, h=num(x.get("highPrice")) or c,
+                         l=num(x.get("lowPrice")) or c, v=num(x.get("accumulatedTradingVolume")), pc=c))
+    rows.sort(key=lambda x: x["d"])
+    for i in range(1, len(rows)): rows[i]["pc"] = rows[i - 1]["c"]
+    full = len(rows)
+    rows = rows[-n:]
+    if rows and full < n and full < 245:                # 최근 상장: 첫날의 '전날 가격'(=공모가)을 따로 가져옴
+        try:
+            q = S.get(f"https://m.stock.naver.com/api/stock/{code}/price?pageSize=60&page={(full - 1) // 60 + 1}", timeout=10).json()
+            f = next((x for x in q if str(x.get("localTradedAt"))[:10] == rows[0]["d"]), None)
+            if f:
+                df = abs(num(f.get("compareToPreviousClosePrice"))); cd = str((f.get("compareToPreviousPrice") or {}).get("code", ""))
+                rows[0]["pc"] = rows[0]["c"] + (df if cd in ("4", "5") else -df)
+        except Exception: pass
+    while rows and rows[-1]["v"] <= 0: rows.pop()
+    return rows
+
+DAUM_BAD = [0]
+def candles(code, n=130):
+    """일봉: 네이버 먼저, 안 되면 다음. 다음이 20번 연속 안 되면 더 기다리지 않고 건너뜀"""
+    if len(code) == 6:
+        for t in range(2):
+            try:
+                rows = candles_naver(code, n)
+                if rows: return rows
+                break
+            except Exception: time.sleep(0.5 + t)
+    if DAUM_BAD[0] >= 20: return None
+    rows = candles_daum(code, n)
+    DAUM_BAD[0] = 0 if rows else DAUM_BAD[0] + 1
+    return rows
+
 def candles_daum(code, n=130):
     """일봉 과거→최신: dict(d, o, h, l, c, v)"""
     sym = "A" + code if len(code) == 6 else code
@@ -417,7 +483,7 @@ def candles_daum(code, n=130):
     for url in (f"https://finance.daum.net/api/charts/{sym}/days?limit={n}&adjusted=true",
                 f"https://finance.daum.net/api/quote/{sym}/days?symbolCode={sym}&page=1&perPage={n}&pagination=true"):
         try:
-            r = S.get(url, headers=h, timeout=15)
+            r = S.get(url, headers=h, timeout=6)
             if r.status_code != 200: continue
             j = r.json()
             data = j.get("data") if isinstance(j, dict) else j
@@ -757,7 +823,7 @@ def judge(rows):
     elif st: mark, txt = "◐", f"외국인 {st}일째 순매수"
     elif ss >= 3: mark, txt = "○", f"외국인 {ss}일 연속 순매도"
     else: mark, txt = "○", "외국인 오늘 순매도"
-    if st == 0 and t["inst"] > 0: txt += " · 기관은 매수"
+    if st == 0 and (t["inst"] or 0) > 0: txt += " · 기관은 매수"
     return dict(mark=mark, txt=txt, st=st, ss=ss, s3=sum(f[:3]), s5=sum(f[:5]))
 
 # ───────── KRX 당일 투자자별 순매수 (장 마감 후 잠정치, 전 종목 한 번에) ─────────
@@ -1039,7 +1105,7 @@ def main():
     IDX = {}
     for label, sym in (("코스피", "069500"), ("코스닥", "229200")):      # KODEX200 · KODEX 코스닥150 로 시장 대신
         try:
-            ic = candles_daum(sym, 260)
+            ic = candles(sym, 260)
             if ic:
                 if OPEN_NOW and ic and ic[-1]["d"].replace("-", "") == _kst.strftime("%Y%m%d"): ic = ic[:-1]   # 장중엔 전날 마감 기준
                 m = {r["d"].replace("-", "."): r["c"] for r in ic}; m["_last"] = ic[-1]["c"]; IDX[label] = m
@@ -1119,7 +1185,7 @@ def main():
                 except Exception as e0: rows = []; src_err = e0
                 if not rows:
                     # 신규상장 첫날 등 수급표가 아직 없으면 일봉으로 표를 채움 (수급 칸은 '집계 전')
-                    c0 = candles_daum(code, 250) or []
+                    c0 = candles(code, 250) or []
                     if not c0: raise RuntimeError(f"수급·일봉 없음 {locals().get('src_err','')}")
                     rows = [dict(d=x["d"].replace("-", "."), close=x["c"], rate=(x["c"] / x["pc"] - 1) * 100 if x.get("pc") else 0.0,
                                  inst=None, frgn=None, hold=0.0) for x in reversed(c0[-20:])]
@@ -1127,7 +1193,7 @@ def main():
                 cdc = []
                 try:
                     rec = None
-                    cdl = candles_daum(code, 250) or []
+                    cdl = candles(code, 250) or []
                     # 지지·저항 (신규상장은 공모가·상장 첫날 기준)
                     try:
                         if cdl:
@@ -1203,6 +1269,11 @@ def main():
     ok = list(byc.values())
     print("ok", len(ok), "bad", len(bad), [(b["name"], b["err"]) for b in bad][:15])
 
+    # 차트가 절반 넘게 비면 저장하지 않음 → '판단 보류'만 뜨는 데이터로 덮어쓰지 않고 직전 데이터를 유지
+    nb = sum(1 for r in ok if r.get("bottom"))
+    print("차트 있는 종목", nb, "/", len(ok))
+    if nb < len(ok) * 0.5: sys.exit("차트 데이터가 절반도 안 옴 → 저장하지 않고 중단")
+
     if not CAPS:
         try: naver_m_codes()
         except Exception as e: print("시총 목록 실패:", e)
@@ -1247,7 +1318,7 @@ def main():
         try:
             kc = None
             for sym in ("KOSPI", "069500"):      # 코스피 지수 → 안 되면 KODEX200으로 대신
-                kc = candles_daum(sym, 260)
+                kc = candles(sym, 260)
                 if kc: print("kospi proxy:", sym); break
             if kc:
                 cl = [r["c"] for r in kc]; kospi_gap = round(cl[-1] / (sum(cl[-20:]) / 20) * 100, 1)
@@ -1280,4 +1351,5 @@ def main():
     json.dump(data, open("data.json", "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     if len(ok) < len(universe) * 0.5: sys.exit("절반 이상 실패 — 차단 의심")
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    _wd.start(); main(); _wd.cancel()
